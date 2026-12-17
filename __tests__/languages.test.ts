@@ -110,6 +110,20 @@ describe("checkByRuns", () => {
     expect(language).toBe("de-DE");
   });
 
+  test("checks one run at a time", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const slow = async (_text: string, code: string) => {
+      peak = Math.max(peak, ++inFlight);
+      await Bun.sleep(1);
+      inFlight--;
+      return { matches: [], language: code };
+    };
+
+    await checkByRuns(`${EN}\n${ES}\n${EN}`, slow);
+    expect(peak).toBe(1);
+  });
+
   test("empty text checks nothing", async () => {
     expect(await checkByRuns("", fake)).toEqual({ matches: [], language: "auto" });
   });
