@@ -27,6 +27,7 @@ import { affectedByCode, docToText, offsetToPos, type Seg } from "./doc-text";
 import { createStatsSender } from "./stats-client";
 import { publishStatus } from "./status";
 import { nativeSpellcheck } from "./native-spellcheck";
+import { singleFlight } from "./single-flight";
 
 const STATUS_ID = "languagetool";
 
@@ -689,18 +690,20 @@ export function languagetoolPlugin(opts: LanguageToolPluginOptions): Plugin {
     },
     view(view: EditorView) {
       let timer: ReturnType<typeof setTimeout> | null = null;
-      let seq = 0; // guards against out-of-order responses
+      // One check at a time: LanguageTool keeps working on a request after the
+      // client gives up, so overlapping requests pile up until it runs out of memory.
+      const checks = singleFlight(runCheck);
       statsSender = shareTokenFromLocation() ? null : createStatsSender(opts.docId);
 
       async function runCheck() {
         try {
-          const { text, segs, holes } = docToText(view.state.doc);
+          const sentDoc = view.state.doc;
+          const { text, segs, holes } = docToText(sentDoc);
           lastSegs = segs;
           if (!text.trim()) {
             view.dispatch(view.state.tr.setMeta(languagetoolPluginKey, DecorationSet.empty));
             return;
           }
-          const mySeq = ++seq;
           const res = await fetch(`/api/languagetool/${opts.docId}`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -716,9 +719,13 @@ export function languagetoolPlugin(opts: LanguageToolPluginOptions): Plugin {
             return;
           }
           const data = (await res.json()) as { matches?: LTMatch[]; language?: string };
-          if (mySeq !== seq) return; // a newer check superseded this one
           clearUnavailable();
           setWorking(true);
+          // Offsets only fit the text that was sent. The edit that changed it has
+          // already scheduled the next check.
+          if (!view.state.doc.eq(sentDoc)) {
+            return;
+          }
           if (data.language) lastLang = data.language;
           // Hints next to inline code are artefacts of its placeholder word.
           const matches = (data.matches ?? []).filter((m) => !affectedByCode(text, holes, m));
@@ -767,14 +774,14 @@ export function languagetoolPlugin(opts: LanguageToolPluginOptions): Plugin {
 
       function schedule() {
         if (timer) clearTimeout(timer);
-        timer = setTimeout(runCheck, CHECK_DEBOUNCE_MS);
+        timer = setTimeout(checks.run, CHECK_DEBOUNCE_MS);
       }
 
       // Expose an immediate re-check for the "Learn word" action.
-      recheck = () => { void runCheck(); };
+      recheck = () => checks.run();
 
       // Initial check shortly after mount (let Yjs sync the doc in first).
-      timer = setTimeout(runCheck, CHECK_DEBOUNCE_MS);
+      timer = setTimeout(checks.run, CHECK_DEBOUNCE_MS);
 
       return {
         update(_view: EditorView, prevState: EditorState) {
@@ -782,6 +789,7 @@ export function languagetoolPlugin(opts: LanguageToolPluginOptions): Plugin {
         },
         destroy() {
           if (timer) clearTimeout(timer);
+          checks.cancel();
           recheck = null;
           clearUnavailable();
           statsSender?.dispose();

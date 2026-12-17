@@ -151,12 +151,13 @@ export async function checkByRuns<M extends { offset: number }>(
     return { matches: [], language: AUTO };
   }
 
-  const results = await Promise.all(
-    runs.map(async (run) => ({
-      run,
-      res: await check(text.slice(run.start, run.end), run.lang ? LANG_CODES[run.lang] : AUTO),
-    })),
-  );
+  // One run at a time: a document that switches language often would otherwise
+  // fill LanguageTool's queue with a single request.
+  const results: Array<{ run: Run; res: RunResult<M> }> = [];
+  for (const run of runs) {
+    const code = run.lang ? LANG_CODES[run.lang] : AUTO;
+    results.push({ run, res: await check(text.slice(run.start, run.end), code) });
+  }
 
   const matches = results.flatMap(({ run, res }) =>
     res.matches.map((m) => ({ ...m, offset: m.offset + run.start, lang: res.language })),
